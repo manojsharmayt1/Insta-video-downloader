@@ -1,80 +1,259 @@
-import os, re, tempfile, shutil, threading, time, logging
+import os
+import re
+import tempfile
+import shutil
+import threading
+import time
+import logging
 from pathlib import Path
+from urllib.parse import urlparse
+
 from flask import Flask, jsonify, request, send_file, after_this_request
 import yt_dlp
 
+
+# ---------------------------------------------------------
+# InstaSave - Flask backend for Render
+# ---------------------------------------------------------
+
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+
 logging.basicConfig(level=logging.INFO)
+app.logger.setLevel(logging.INFO)
+
+# For production, set this to your exact frontend origin.
+# Example: https://your-website.example
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
-URL_RE = re.compile(r"^https?://(www\\.)?instagram\\.com/(reel|reels|p|tv)/[A-Za-z0-9_-]+/?(?:\\?.*)?$", re.I)
+
+INSTAGRAM_HOSTS = {"instagram.com", "www.instagram.com"}
+POST_PATH_RE = re.compile(
+    r"^/(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?$",
+    re.IGNORECASE,
+)
+
+
+# ---------------------------------------------------------
+# CORS
+# ---------------------------------------------------------
 
 @app.after_request
-def cors(response):
+def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
     response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Vary"] = "Origin"
     return response
 
-@app.route("/api/<path:path>", methods=["OPTIONS"])
-def options(path):
+
+@app.route("/api/<path:unused_path>", methods=["OPTIONS"])
+def api_preflight(unused_path):
     return "", 204
 
-def url_from_request():
-    data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
-    return url if URL_RE.match(url) else None
 
-def ydl_opts(template, skip=False):
-    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
-            "format": "best[ext=mp4]/best", "outtmpl": template,
-            "retries": 2, "fragment_retries": 2, "socket_timeout": 30}
-    if skip: opts["skip_download"] = True
-    return opts
+# ---------------------------------------------------------
+# URL validation
+# ---------------------------------------------------------
+
+def is_valid_instagram_url(value):
+    if not isinstance(value, str):
+        return False
+
+    value = value.strip()
+    if not value:
+        return False
+
+    try:
+        parsed = urlparse(value)
+        hostname = (parsed.hostname or "").lower()
+
+        if parsed.scheme not in ("http", "https"):
+            return False
+
+        if hostname not in INSTAGRAM_HOSTS:
+            return False
+
+        if not POST_PATH_RE.fullmatch(parsed.path):
+            return False
+
+        return True
+
+    except (ValueError, TypeError):
+        return False
+
+
+def get_instagram_url():
+    payload = request.get_json(silent=True)
+
+    if not isinstance(payload, dict):
+        return None
+
+    url = payload.get("url")
+    return url.strip() if is_valid_instagram_url(url) else None
+
+
+# ---------------------------------------------------------
+# yt-dlp options
+# ---------------------------------------------------------
+
+def make_ydl_options(output_template, skip_download=False):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        # Prefer a single MP4 file. This avoids requiring FFmpeg
+        # to merge separate video and audio streams on Render.
+        "format": "best[ext=mp4]/best",
+        "outtmpl": output_template,
+        "retries": 2,
+        "fragment_retries": 2,
+        "socket_timeout": 30,
+    }
+
+    if skip_download:
+        options["skip_download"] = True
+
+    return options
+
+
+# ---------------------------------------------------------
+# Health check
+# ---------------------------------------------------------
 
 @app.get("/health")
 def health():
     return jsonify(status="ok")
 
+
+# ---------------------------------------------------------
+# Get video information
+# ---------------------------------------------------------
+
 @app.post("/api/info")
-def info():
-    url = url_from_request()
-    if not url: return jsonify(error="Valid public Instagram URL required."), 400
+def video_info():
+    url = get_instagram_url()
+
+    if not url:
+        return jsonify(
+            error="Valid Instagram Reel, post, or video URL required."
+        ), 400
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts(str(Path(tempfile.gettempdir()) / "info_%(id)s.%(ext)s"), True)) as ydl:
-            data = ydl.extract_info(url, download=False)
-        return jsonify(title=data.get("title") or "Instagram video", thumbnail=data.get("thumbnail"), duration=data.get("duration"))
+        info_template = str(
+            Path(tempfile.gettempdir()) / "instasave_info_%(id)s.%(ext)s"
+        )
+
+        with yt_dlp.YoutubeDL(
+            make_ydl_options(info_template, skip_download=True)
+        ) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        return jsonify(
+            title=info.get("title") or "Instagram video",
+            thumbnail=info.get("thumbnail"),
+            duration=info.get("duration"),
+        )
+
     except Exception:
-        app.logger.exception("Instagram info extraction failed")
-        return jsonify(error="Could not read this post. It may be private, restricted, or temporarily blocked by Instagram."), 422
+        app.logger.exception("Instagram information extraction failed")
+        return jsonify(
+            error=(
+                "Instagram could not provide this post. It may be private, "
+                "restricted, unavailable, or temporarily rate-limited."
+            )
+        ), 422
+
+
+# ---------------------------------------------------------
+# Download video
+# ---------------------------------------------------------
 
 @app.post("/api/download")
-def download():
-    url = url_from_request()
-    if not url: return jsonify(error="Valid public Instagram URL required."), 400
-    folder = tempfile.mkdtemp(prefix="instasave-")
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts(str(Path(folder) / "%(id)s.%(ext)s"))) as ydl:
-            info = ydl.extract_info(url, download=True)
-            prepared = Path(ydl.prepare_filename(info))
-        candidates = [p for p in Path(folder).iterdir() if p.is_file()]
-        if not candidates: raise FileNotFoundError("yt-dlp produced no output")
-        path = prepared if prepared.exists() else max(candidates, key=lambda p: p.stat().st_size)
+def download_video():
+    url = get_instagram_url()
 
+    if not url:
+        return jsonify(
+            error="Valid Instagram Reel, post, or video URL required."
+        ), 400
+
+    work_dir = tempfile.mkdtemp(prefix="instasave-")
+
+    try:
+        output_template = str(
+            Path(work_dir) / "instagram_%(id)s.%(ext)s"
+        )
+
+        with yt_dlp.YoutubeDL(
+            make_ydl_options(output_template)
+        ) as ydl:
+            info = ydl.extract_info(url, download=True)
+            prepared_path = Path(ydl.prepare_filename(info))
+
+        # Locate the actual downloaded file. The final extension can
+        # differ from the initially prepared filename.
+        candidates = [
+            path for path in Path(work_dir).iterdir()
+            if path.is_file()
+        ]
+
+        if not candidates:
+            raise FileNotFoundError(
+                "yt-dlp completed without creating an output file."
+            )
+
+        if prepared_path.exists():
+            file_path = prepared_path
+        else:
+            file_path = max(
+                candidates,
+                key=lambda path: path.stat().st_size
+            )
+
+        # Remove temporary files after the response has had time to
+        # finish streaming the download to the user.
         @after_this_request
-        def cleanup(response):
-            def remove_later():
-                time.sleep(90)
-                shutil.rmtree(folder, ignore_errors=True)
-            threading.Thread(target=remove_later, daemon=True).start()
+        def schedule_cleanup(response):
+            def cleanup_later():
+                time.sleep(120)
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+            threading.Thread(
+                target=cleanup_later,
+                daemon=True
+            ).start()
+
             return response
 
-        return send_file(str(path), as_attachment=True,
-                         download_name="instagram-video" + path.suffix)
+        extension = file_path.suffix or ".mp4"
+
+        return send_file(
+            str(file_path),
+            as_attachment=True,
+            download_name=f"instagram-video{extension}",
+            mimetype=(
+                "video/mp4"
+                if extension.lower() == ".mp4"
+                else "application/octet-stream"
+            ),
+        )
+
     except Exception:
         app.logger.exception("Instagram video download failed")
-        shutil.rmtree(folder, ignore_errors=True)
-        return jsonify(error="Download failed while preparing the file. Check Render logs for details."), 422
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+        return jsonify(
+            error=(
+                "Download failed while preparing the video. "
+                "Please check the Render application logs."
+            )
+        ), 422
+
+
+# ---------------------------------------------------------
+# Local development entry point
+# ---------------------------------------------------------
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+    port = int(os.environ.get("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port)
